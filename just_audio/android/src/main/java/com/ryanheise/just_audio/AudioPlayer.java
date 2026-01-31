@@ -8,6 +8,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.common.C;
 import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl;
 import androidx.media3.exoplayer.DefaultLoadControl;
@@ -74,6 +76,35 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     public static final int ERROR_ABORT = 10000000;
 
     static final String TAG = "AudioPlayer";
+
+    /**
+     * Functional interface for providing custom AudioSink instances.
+     * This allows apps to inject custom audio routing behavior.
+     */
+    public interface AudioSinkProvider {
+        AudioSink createAudioSink(Context context);
+    }
+
+    private static AudioSinkProvider audioSinkProvider = null;
+
+    /**
+     * Set a custom AudioSinkProvider to be used for all new AudioPlayer instances.
+     * This must be called before any AudioPlayer instances are created.
+     *
+     * @param provider The AudioSinkProvider to use, or null to use the default.
+     */
+    public static void setAudioSinkProvider(AudioSinkProvider provider) {
+        audioSinkProvider = provider;
+    }
+
+    /**
+     * Get the currently set AudioSinkProvider.
+     *
+     * @return The current AudioSinkProvider, or null if using the default.
+     */
+    public static AudioSinkProvider getAudioSinkProvider() {
+        return audioSinkProvider;
+    }
 
     private static Random random = new Random();
 
@@ -776,13 +807,59 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
 
     private void ensurePlayerInitialized() {
         if (player == null) {
-            RenderersFactory renderersFactory = (eventHandler, videoListener, audioListener, textOutput, metadataOutput) -> {
-                Renderer[] defaultRenderers = new DefaultRenderersFactory(context)
-                    .createRenderers(eventHandler, videoListener, audioListener, textOutput, metadataOutput);
-                Renderer[] allRenderers = Arrays.copyOf(defaultRenderers, defaultRenderers.length + 1);
-                allRenderers[defaultRenderers.length] = new ObserverRenderer();
-                return allRenderers;
-            };
+            // Create the RenderersFactory, optionally with custom AudioSink
+            RenderersFactory renderersFactory;
+            if (audioSinkProvider != null) {
+                // Use custom AudioSink provider for per-track routing
+                final AudioSink customAudioSink = audioSinkProvider.createAudioSink(context);
+                Log.d(TAG, "Using custom AudioSinkProvider for player initialization: " + customAudioSink.getClass().getName());
+
+                // Create a custom RenderersFactory that uses our AudioSink
+                final DefaultRenderersFactory baseFactory = new DefaultRenderersFactory(context);
+                baseFactory.setEnableAudioTrackPlaybackParams(true);
+
+                renderersFactory = (eventHandler, videoListener, audioListener, textOutput, metadataOutput) -> {
+                    // Get default renderers
+                    Renderer[] defaultRenderers = baseFactory.createRenderers(
+                        eventHandler, videoListener, audioListener, textOutput, metadataOutput);
+
+                    // Create our custom audio renderer with the custom AudioSink
+                    androidx.media3.exoplayer.audio.MediaCodecAudioRenderer customAudioRenderer =
+                        new androidx.media3.exoplayer.audio.MediaCodecAudioRenderer(
+                            context,
+                            androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT,
+                            eventHandler,
+                            audioListener,
+                            customAudioSink
+                        );
+
+                    // Replace the default audio renderer with our custom one
+                    java.util.List<Renderer> rendererList = new java.util.ArrayList<>();
+                    for (Renderer renderer : defaultRenderers) {
+                        if (renderer instanceof androidx.media3.exoplayer.audio.MediaCodecAudioRenderer) {
+                            // Skip the default audio renderer
+                            Log.d(TAG, "Replacing default MediaCodecAudioRenderer with custom one");
+                            continue;
+                        }
+                        rendererList.add(renderer);
+                    }
+                    // Add our custom audio renderer
+                    rendererList.add(customAudioRenderer);
+                    // Add observer renderer
+                    rendererList.add(new ObserverRenderer());
+
+                    Log.d(TAG, "Created " + rendererList.size() + " renderers with custom AudioSink");
+                    return rendererList.toArray(new Renderer[0]);
+                };
+            } else {
+                renderersFactory = (eventHandler, videoListener, audioListener, textOutput, metadataOutput) -> {
+                    Renderer[] defaultRenderers = new DefaultRenderersFactory(context)
+                        .createRenderers(eventHandler, videoListener, audioListener, textOutput, metadataOutput);
+                    Renderer[] allRenderers = Arrays.copyOf(defaultRenderers, defaultRenderers.length + 1);
+                    allRenderers[defaultRenderers.length] = new ObserverRenderer();
+                    return allRenderers;
+                };
+            }
             ExoPlayer.Builder builder = new ExoPlayer.Builder(context, renderersFactory);
             builder.setUseLazyPreparation(useLazyPreparation);
             if (loadControl != null) {
